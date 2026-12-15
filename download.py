@@ -14,7 +14,7 @@ from pathlib import Path
 import psutil
 import requests
 
-from cloud import engine, pan
+from cloud import VerificationRequired, pan
 from common import (
     DEFAULT,
     STATE,
@@ -25,11 +25,13 @@ from common import (
     progress,
     require_engine,
     route,
+    share_urls,
     space,
     verify,
 )
 from direct import direct
 from media import media
+from transfer import add_options
 
 
 def parser():
@@ -38,6 +40,8 @@ def parser():
         "action",
         choices=[
             "doctor",
+            "accounts",
+            "login",
             "probe",
             "get",
             "status",
@@ -49,25 +53,17 @@ def parser():
     )
     p.add_argument("urls", nargs="*", metavar="URL_OR_ID")
     p.add_argument("--out", type=Path, default=DEFAULT)
-    p.add_argument("--mode", choices=["auto", "file", "media", "page"], default="auto")
+    p.add_argument("--check", action="store_true", help="在线检查有登录记录的服务")
     opts = p.add_mutually_exclusive_group()
-    opts.add_argument("--audio", action="store_true")
-    opts.add_argument("--images", action="store_true")
-    opts.add_argument("--height", type=int)
-    opts = p.add_mutually_exclusive_group()
-    opts.add_argument("--all", action="store_true")
-    opts.add_argument("--pick", type=lambda s: [int(i) for i in s.split(",")])
-    for name in [
-        "subs",
-        "cover",
-        "no-text",
-        "browser",
-        "yuanbao",
-        "allow-stage",
-        "interactive",
-        "stdin",
-    ]:
-        p.add_argument("--" + name, action="store_true")
+    opts.add_argument(
+        "--skip-login", metavar="SERVICE", help="在本机登录引导中跳过指定平台"
+    )
+    opts.add_argument(
+        "--restore-login", metavar="SERVICE", help="恢复指定平台的登录提示"
+    )
+    add_options(p)
+    p.add_argument("--interactive", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--stdin", action="store_true")
     return p
 
 
@@ -123,22 +119,14 @@ def doctor(folder):
         bilibili_saved=Path(bilibili.COOKIE_PATH).is_file(),
         budget=plan(folder),
     )
-    from cloud import EXE
+    from accounts import clouds
 
-    if EXE.is_file():
-        with (
-            lock(STATE / "pan.lock", lambda: False),
-            engine(STATE / "check", folder) as e,
-        ):
-            result["pan"] = e.call("ping")
-            result["saved_logins"] = [
-                x["provider"] for x in e.call("accounts") if x["loggedIn"]
-            ]
-            result["share_detection"] = bool(
-                e.call("detect", text="https://pan.baidu.com/s/1example?pwd=1234")[
-                    "shares"
-                ]
-            )
+    with lock(STATE / "check.lock", lambda: False):
+        accounts, info = clouds(False, folder, diagnose=True)
+    result.update(info)
+    result["saved_logins"] = [
+        k for k, v in accounts.items() if v["state"] in ("ok", "saved")
+    ]
     return result
 
 
@@ -155,6 +143,21 @@ def check_done(result):
 
 def run(a):
     STATE.mkdir(exist_ok=True, parents=True, mode=0o755 if os.name == "nt" else 0o700)
+    if a.skip_login or a.restore_login:
+        if a.action != "accounts":
+            raise Issue("请使用 accounts 设置登录提示")
+        from accounts import set_prompt
+
+        with lock(STATE / "preferences.lock", lambda: False):
+            return set_prompt(a.skip_login or a.restore_login, skip=bool(a.skip_login))
+    if a.action in ("accounts", "login"):
+        from accounts import login, report
+
+        if a.action == "login":
+            with lock(STATE / "login.lock", lambda: True):
+                return login(a.urls, a.check)
+        with lock(STATE / "check.lock", lambda: False):
+            return report(a.check)
     if a.action == "doctor":
         a.out.mkdir(exist_ok=True, parents=True)
         return doctor(a.out)
@@ -197,6 +200,8 @@ def run(a):
             raise Issue("任务仍在运行")
         opts = read(job / "request.json")
         opts["interactive"] = a.interactive
+        for name in ("baidu_files", "baidu_connections"):
+            opts[name] = getattr(a, name) or opts.get(name)
         opts["allow_stage"] = a.allow_stage or opts["allow_stage"]
         opts["yuanbao"] = a.yuanbao or opts["yuanbao"]
         opts["browser"] = a.browser or opts["browser"]
@@ -204,10 +209,12 @@ def run(a):
         a = argparse.Namespace(**opts)
     else:
         if a.stdin:
-            a.urls += [s.strip() for s in sys.stdin if s.strip()]
+            a.urls.append(sys.stdin.read())
         if not a.urls:
             raise Issue("缺少下载链接")
-        a.urls = list(dict.fromkeys(a.urls))
+        a.urls = share_urls(a.urls)
+        if not a.urls:
+            raise Issue("缺少下载链接")
         for url in a.urls:
             route(url, a.mode)
         job = job_dir(uuid.uuid4().hex[:24])
@@ -215,6 +222,11 @@ def run(a):
         a.out = a.out.resolve()
         atomic(job / "request.json", dict(vars(a), out=str(a.out)))
     a.probe = a.action == "probe"
+    if a.interactive is None:
+        a.interactive = os.name == "nt" and not any(
+            os.environ.get(k)
+            for k in ("SSH_CONNECTION", "SSH_CLIENT", "AGENT_DOWNLOAD_HEADLESS", "CI")
+        )
     a.job = job.name
     a.stop = (job / "stop").exists
     with lock(job / "run.lock", lambda: True):
@@ -232,16 +244,19 @@ def run(a):
             def work(dest=dest, url=url, kind=kind, i=i):
                 dest.mkdir(parents=True, exist_ok=True)
                 space(dest)
-                budget = plan(dest, "baidu.com" in url.split("/")[2])
+                budget = {} if kind == "file" else plan(dest)
                 if kind == "file":
-                    budget.update(jobs=1, threads=1)
-                progress(
-                    i,
-                    "starting",
-                    kind=kind,
-                    jobs=budget["jobs"],
-                    threads=budget["threads"],
-                )
+                    progress(i, "opening_file", kind=kind)
+                elif kind == "pan":
+                    progress(i, "opening_share", kind=kind)
+                else:
+                    progress(
+                        i,
+                        "starting",
+                        kind=kind,
+                        jobs=budget["jobs"],
+                        threads=budget["threads"],
+                    )
                 return dict(
                     item=i,
                     kind=kind,
@@ -273,8 +288,10 @@ def run(a):
                         result = work()
                     atomic(cached, result)
             except (Exception, KeyboardInterrupt) as exc:
-                if isinstance(exc, KeyboardInterrupt):
+                if isinstance(exc, (KeyboardInterrupt, VerificationRequired)):
                     (job / "stop").touch()
+                    if isinstance(exc, VerificationRequired):
+                        receipt["needs_verification"] = True
                 msg = (
                     str(exc)
                     if isinstance(exc, Issue)
@@ -304,7 +321,7 @@ if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr, sys.stdin):
         stream.reconfigure(encoding="utf8")
     try:
-        result = run(parser().parse_args())
+        result = run(parser().parse_intermixed_args())
         if result is not None:
             emit(**result)
             if result.get("state") in ("failed", "paused", "interrupted"):

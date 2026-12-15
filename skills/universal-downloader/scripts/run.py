@@ -9,6 +9,12 @@ from pathlib import Path
 here = Path(__file__).resolve()
 config = here.parent.parent / "local.json"
 settings = json.loads(config.read_text(encoding="utf8")) if config.is_file() else {}
+if "host" in settings:
+    from transfer import main
+
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf8")
+    raise SystemExit(main([settings["host"], *sys.argv[1:]]))
 root = Path(settings.get("root", here.parents[3]))
 python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 if "out" in settings:

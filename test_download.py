@@ -2,16 +2,20 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
+import accounts
 import cloud
 import common
 import download
+import transfer
 
 
 @pytest.fixture()
@@ -21,6 +25,8 @@ def server(monkeypatch):
     monkeypatch.setenv("APPDATA", str(root))
     monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
     monkeypatch.setattr(download, "STATE", root / "state")
+    monkeypatch.setattr(cloud, "STATE", root / "state")
+    monkeypatch.setattr(accounts, "STATE", root / "state")
     monkeypatch.setattr(download, "DEFAULT", root / "output")
     (root / "one.txt").write_bytes(b"public sample")
     (root / "false.pdf").write_bytes(b"<html>login</html>")
@@ -96,6 +102,62 @@ def test_batch(server):
     assert "error" in result["results"][1]
     assert run("status", result["job"]) == result
     assert run("resume", result["job"])["results"][0]["files"][0] == record
+
+
+def test_share_text(monkeypatch):
+    import io
+
+    s = "分享链接\nhttps://pan.baidu.com/s/sample?x=1\n提取码：ab23"
+    assert common.share_urls([s]) == ["https://pan.baidu.com/s/sample?x=1&pwd=ab23"]
+    assert common.share_urls([s.replace("x=1", "pwd=xyz4")]) == [
+        "https://pan.baidu.com/s/sample?pwd=xyz4"
+    ]
+    url = "https://example.org/archive.zip?x=abc%2B%2F&part=1"
+    assert common.share_urls([url, url]) == [url]
+    assert common.share_urls(["链接 " + url + " 提取码 ab23"]) == [url]
+    with pytest.raises(common.Issue):
+        common.share_urls(["这里没有分享"])
+    monkeypatch.setattr(download, "STATE", Path("out/fixture/state").resolve())
+    monkeypatch.setattr(download, "DEFAULT", Path("out/fixture/output").resolve())
+    monkeypatch.setattr(download, "pan", lambda url, *a: {"parsed": url})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(s))
+    assert run("probe", "--stdin")["results"][0]["parsed"].endswith("&pwd=ab23")
+
+
+def test_douyin_share(server, monkeypatch):
+    common.require_engine()
+    from app.extractors import DouyinShareIE
+
+    sample = {
+        "desc": "虚构短片\n第二行说明",
+        "author": {"nickname": "测试作者"},
+        "video": {"duration": 4000},
+    }
+    formats = [
+        {
+            "url": server + "/film.mp4",
+            "ext": "mp4",
+            "format_id": "sample",
+            "acodec": "aac",
+            "vcodec": "h264",
+            "width": 640,
+            "height": 360,
+        }
+    ]
+    page = SimpleNamespace(url="https://www.douyin.com/video/7000000000000000000")
+    monkeypatch.setattr(
+        DouyinShareIE, "_download_webpage_handle", lambda *a, **kw: ("sample", page)
+    )
+    monkeypatch.setattr(DouyinShareIE, "_fetch_item", lambda *a, **kw: sample)
+    monkeypatch.setattr(DouyinShareIE, "_extract_formats", lambda *a, **kw: formats)
+    result = run("get", "复制分享内容，打开 https://v.douyin.com/test123/ 查看短片。")
+    assert result["state"] == "done", result
+    files = result["results"][0]["files"]
+    assert (
+        files[0]["sha256"]
+        == hashlib.sha256(Path("out/fixture/film.mp4").read_bytes()).hexdigest()
+    )
+    assert "第二行说明" in Path(files[-1]["path"]).read_text(encoding="utf8")
 
 
 def test_range(server):
@@ -205,7 +267,7 @@ def test_playlist_and_subtitles(server, monkeypatch):
 
 def test_gates(server):
     assert run("get", "https://weixin.qq.com/sph/Fake")["state"] == "failed"
-    assert common.plan(".", True)["jobs"] == common.plan(".", True)["threads"] == 1
+    assert cloud.baidu_limits({}, common.plan(".")) == (1, 1)
     assert common.route("https://pan.baidu.com/s/test") == "pan"
     assert common.route("https://pan.baidu.com.invalid/download.txt") == "file"
     with pytest.raises(common.Issue):
@@ -288,10 +350,6 @@ def test_engine(server):
 
 
 def test_transfer(server, monkeypatch):
-    import sys
-
-    import transfer
-
     def local(target, req):
         p = subprocess.Popen(
             [sys.executable, "skills/universal-downloader/scripts/run.py", "host"],
@@ -315,6 +373,11 @@ def test_transfer(server, monkeypatch):
     path = transfer.pull("local", status, download.DEFAULT / "client")
     assert (path / "001-one.txt").read_bytes() == b"public sample"
     assert transfer.pull("local", status, download.DEFAULT / "client") == path
+    bad = transfer.send("local", dict(action="get", urls=[server + "/false.pdf"]))
+    assert bad["state"] == "failed" and bad["job"]
+    bad = transfer.send("local", dict(action="get", urls=["--out=a"]))
+    assert bad["state"] == "failed"
+    assert not (download.DEFAULT / "a").exists()
 
 
 def test_limits(monkeypatch):
@@ -337,3 +400,10 @@ def test_limits(monkeypatch):
     assert common.plan(".")["jobs"] == 3 and common.plan(".")["threads"] == 8
     monkeypatch.setattr(common.psutil, "cpu_percent", lambda interval: 95)
     assert common.plan(".")["jobs"] == 1 and common.plan(".")["threads"] == 1
+    samples = iter([92, 15])
+    monkeypatch.setattr(common.psutil, "cpu_percent", lambda interval: next(samples))
+    assert not common.plan(".")["busy"]
+    monkeypatch.setattr(
+        common.psutil, "virtual_memory", lambda: NS(available=512 * 2**20)
+    )
+    assert common.plan(".")["busy"]

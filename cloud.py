@@ -4,19 +4,122 @@ import base64
 import json
 import os
 import queue
-import shutil
 import subprocess
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from common import DESKTOP, ROOT, STATE, Issue, atomic, progress, space, verify
+from common import (
+    BAIDU,
+    ROOT,
+    STATE,
+    Issue,
+    atomic,
+    domain,
+    match,
+    progress,
+    space,
+    verify,
+)
 from media import choose
 
-EXE = Path(os.getenv("PAN_ENGINE", ROOT / ".venv" / "pan-engine.exe"))
-if not EXE.exists() and "PAN_ENGINE" not in os.environ:
-    EXE = DESKTOP / "_internal" / "pan-engine.exe"
+EXE = Path(os.getenv("PAN_ENGINE", ROOT / ".venv" / "agent-pan.exe"))
+
+LOGIN_IDS = ("baidu", "quark", "pan123", "pikpak")
+
+
+class VerificationRequired(Issue):
+    pass
+
+
+def provider_of(url):
+    host = domain(url)
+    for name, hosts in (
+        ("baidu", BAIDU),
+        ("quark", ("quark.cn",)),
+        ("mega", ("mega.nz", "mega.io", "mega.co.nz")),
+        ("pikpak", ("mypikpak.net", "mypikpak.com")),
+    ):
+        if match(host, hosts):
+            return name
+    return "pan123"
+
+
+def login_dir(provider):
+    if provider not in LOGIN_IDS:
+        raise Issue("不支持此网盘登录")
+    return STATE / "logins" / provider
+
+
+def login_source(provider):
+    if provider in LOGIN_IDS:
+        extra = login_dir(provider)
+        if (extra / "enabled").is_file() and (extra / "accounts.dat").is_file():
+            return extra / "accounts.dat"
+    return (
+        Path(os.getenv("APPDATA", Path.home()))
+        / "VideoDownloader"
+        / "pan"
+        / "accounts.dat"
+    )
+
+
+def baidu_limits(account, budget, jobs=None, threads=None):
+    verified = (
+        account.get("provider") == "baidu"
+        and account.get("loggedIn")
+        and account.get("checked")
+        and not account.get("expired", True)
+        and account.get("isVip")
+    )
+    if not verified or budget.get("busy"):
+        return (1, 1)
+    return (
+        min(20, jobs or min(2, budget["jobs"])),
+        min(20, threads or min(8, budget["threads"])),
+    )
+
+
+def account_view(e, provider, check=False, account=None):
+    if account is None:
+        account = next(
+            (x for x in e.call("accounts") or [] if x["provider"] == provider), {}
+        )
+    if check and account.get("loggedIn") and not account.get("checked"):
+        try:
+            account = e.call("refreshAccount", provider=provider, force=False)
+        except VerificationRequired:
+            raise
+        except Issue:
+            account = dict(account, checked=False)
+    return account
+
+
+def configure(e, provider, budget, args):
+    jobs, threads = budget["jobs"], budget["threads"]
+    if provider == "baidu":
+        # openShare already checks the account. Reuse that result when available.
+        account = account_view(e, provider, True)
+        if account.get("expired"):
+            raise Issue("百度网盘登录已过期，请在主机重新扫码")
+        jobs, threads = baidu_limits(
+            account,
+            budget,
+            getattr(args, "baidu_files", None),
+            getattr(args, "baidu_connections", None),
+        )
+    if e.challenged:
+        jobs = 1
+    cfg = e.call("getSettings")
+    cfg.update(maxConcurrent=jobs, connsPerTask=threads, maxAutoRetries=0)
+    saved = e.call("saveSettings", settings=cfg)
+    if not saved or any(
+        saved.get(k) != cfg[k]
+        for k in ("maxConcurrent", "connsPerTask", "maxAutoRetries")
+    ):
+        raise Issue("网盘引擎未应用并发设置")
+    return dict(jobs=jobs, threads=threads)
 
 
 def ask_person(challenge):
@@ -31,7 +134,8 @@ def ask_person(challenge):
     win = tk.Tk()
     win.title("网盘验证")
     pic = ImageTk.PhotoImage(image)
-    tk.Label(win, text="下载已暂停，请输入图中的验证码", padx=22, pady=10).pack()
+    win.attributes("-topmost", True)
+    tk.Label(win, text="百度网盘需要验证，输入后自动继续", padx=22, pady=10).pack()
     tk.Label(win, image=pic).pack()
     value = tk.Entry(win)
     value.pack(pady=8)
@@ -39,10 +143,14 @@ def ask_person(challenge):
     answer = []
 
     def done(*_):
-        answer.append(value.get().strip())
+        code = value.get().strip()
+        if not code:
+            return
+        answer.append(code)
         win.destroy()
 
     value.bind("<Return>", done)
+    win.bind("<Escape>", lambda _: win.destroy())
     tk.Button(win, text="验证并继续", command=done).pack()
     tk.Button(win, text="暂停任务", command=win.destroy).pack(pady=8)
     win.after(160000, win.destroy)
@@ -51,9 +159,9 @@ def ask_person(challenge):
 
 
 class Engine:
-    def __init__(self, data, out, interactive):
+    def __init__(self, data, out, interactive, account_file, allow_stage):
         if not EXE.is_file():
-            raise Issue("未找到 pan-engine，请配置 PAN_ENGINE")
+            raise Issue("请先在下载主机运行 python setup_pan.py")
         self.p = subprocess.Popen(
             [
                 str(EXE),
@@ -63,6 +171,9 @@ class Engine:
                 str(out),
                 "-app-version",
                 "2.8.1",
+                "-account-file",
+                str(account_file),
+                *(["-allow-stage"] if allow_stage else []),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -73,6 +184,10 @@ class Engine:
         self.replies = {}
         self.i = 0
         self.interactive = interactive
+        self.challenged = False
+        self.handling = False
+        self.pending = False
+        self.item = 0
 
         def read():
             try:
@@ -109,13 +224,10 @@ class Engine:
             if "id" in msg:
                 self.replies[msg["id"]] = msg
             if msg.get("event") == "captcha":
-                if not self.interactive:
-                    raise Issue("网盘需要人工验证，请在主机用 --interactive 继续")
-                for cap in self.call("pendingCaptchas") or []:
-                    code = ask_person(cap)
-                    if not code:
-                        raise Issue("已暂停验证")
-                    self.call("submitCaptcha", id=cap["id"], code=code)
+                self.pending = True
+                if not self.handling:
+                    self.handle_verification()
+                    deadline = time.monotonic() + 210
         reply = self.replies.pop(key)
         if reply.get("error"):
             reason = reply["error"]
@@ -126,44 +238,73 @@ class Engine:
             )
         return reply.get("result")
 
+    def handle_verification(self):
+        self.handling = True
+        try:
+            while self.pending:
+                self.pending = False
+                requests = self.call("pendingCaptchas") or []
+                if not requests:
+                    continue
+                if not self.challenged:
+                    self.challenged = True
+                    cfg = self.call("getSettings")
+                    if cfg["maxConcurrent"] > 1:
+                        self.call(
+                            "saveSettings",
+                            settings=dict(cfg, maxConcurrent=1, maxAutoRetries=0),
+                        )
+                for cap in requests:
+                    progress(self.item, "verification_required")
+                    if not self.interactive:
+                        raise VerificationRequired("网盘需要验证，请在主机继续此任务")
+                    try:
+                        code = ask_person(cap)
+                    except (ImportError, OSError, RuntimeError) as exc:
+                        raise VerificationRequired("请在主机桌面继续验证") from exc
+                    if not code:
+                        raise VerificationRequired("已保留任务，继续时再验证")
+                    try:
+                        self.call("submitCaptcha", id=cap["id"], code=code)
+                    except Issue as exc:
+                        raise VerificationRequired(
+                            "验证未完成，已保留当前任务"
+                        ) from exc
+                    progress(self.item, "checking")
+        finally:
+            self.handling = False
+
 
 @contextmanager
-def engine(data, out, interactive=False):
+def engine(data, out, interactive=False, provider=None, allow_stage=False):
     data.mkdir(parents=True, exist_ok=True, mode=0o755 if os.name == "nt" else 0o700)
-    original = (
-        Path(os.getenv("APPDATA", Path.home()))
-        / "VideoDownloader"
-        / "pan"
-        / "accounts.dat"
-    )
+    original = login_source(provider)
     local = data / "accounts.dat"
-    if original.is_file():
-        shutil.copyfile(original, local)
+    if local.resolve() == original.resolve():
+        raise Issue("任务与账号目录必须分开")
+    e = Engine(data, out, interactive, original, allow_stage)
     try:
-        e = Engine(data, out, interactive)
-        try:
-            yield e
-        finally:
-            e.close()
+        yield e
+    except (KeyboardInterrupt, VerificationRequired):
+        e.handling = True
+        if e.p.poll() is None:
+            e.call("pauseAll")
+        raise
     finally:
-        local.unlink(missing_ok=True)
+        e.close()
 
 
 def pan(url, folder, args, budget, index):
     data = STATE / "pan" / args.job / str(index)
-    with engine(data, folder, args.interactive) as e:
+    provider = provider_of(url)
+    with engine(data, folder, args.interactive, provider, args.allow_stage) as e:
+        e.item = index
         links = e.call("detect", text=url).get("shares") or []
         if len(links) != 1:
             raise Issue("请提供一个网盘分享链接")
         link = links[0]
-        baidu = link["provider"] == "baidu"
-        cfg = e.call("getSettings")
-        cfg.update(
-            maxConcurrent=1 if baidu else budget["jobs"],
-            connsPerTask=1 if baidu else budget["threads"],
-            maxAutoRetries=0,
-        )
-        e.call("saveSettings", settings=cfg)
+        if provider != link["provider"]:
+            raise Issue("网盘链接与账号类型不匹配")
         tasks = e.call("listTasks") or []
         receipt = data / "accepted.json"
         if tasks:
@@ -171,6 +312,8 @@ def pan(url, folder, args, budget, index):
                 json.loads(receipt.read_text())
             ):
                 raise Issue("上次加入队列未完整确认，请核对后新建任务")
+            limits = configure(e, provider, budget, args)
+            progress(index, "configured", **limits)
             for t in tasks:
                 if t["status"] in ("failed", "paused"):
                     e.call("resume", id=t["id"])
@@ -206,6 +349,8 @@ def pan(url, folder, args, budget, index):
                 if note.get("text") and not args.allow_stage:
                     raise Issue("需要临时转存和清理网盘文件，授权后使用 --allow-stage")
             space(folder, sum(max(0, v) for v in sizes))
+            limits = configure(e, provider, budget, args)
+            progress(index, "configured", **limits)
             result = e.call(
                 "addShareTasks", sessionId=sid, entries=entries, saveDir=str(folder)
             )
@@ -221,6 +366,10 @@ def pan(url, folder, args, budget, index):
                 raise Issue("任务列表发生变化")
             if args.stop() or any(t["status"] in ("failed", "paused") for t in tasks):
                 e.call("pauseAll")
+                if any("--allow-stage" in (t.get("error") or "") for t in tasks):
+                    raise Issue(
+                        "该文件需要临时转存并清理，确认后用 resume 任务编号 --allow-stage 继续"
+                    )
                 raise Issue("网盘队列已暂停，请核对登录状态和文件权限后继续")
             if all(t["status"] == "completed" for t in tasks):
                 break
@@ -240,4 +389,4 @@ def pan(url, folder, args, budget, index):
             if t["size"] >= 0 and item["bytes"] != t["size"]:
                 raise Issue("网盘文件长度不符")
             files.append(item)
-        return dict(files=files)
+        return dict(files=files, limits=limits, verification=e.challenged)

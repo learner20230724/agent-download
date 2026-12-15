@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import psutil
 
@@ -24,9 +24,9 @@ STATE = Path(os.getenv("AGENT_DOWNLOAD_HOME", Path.home() / ".agent-download"))
 DEFAULT = Path(
     os.getenv("AGENT_DOWNLOAD_DIR", Path.home() / "Downloads" / "AgentDownload")
 )
+BAIDU = ("pan.baidu.com", "yun.baidu.com")
 PAN = (
-    "pan.baidu.com",
-    "yun.baidu.com",
+    *BAIDU,
     "pan.quark.cn",
     "123pan.com",
     "123684.com",
@@ -75,7 +75,7 @@ def route(url, mode="auto"):
     return "file" if Path(urlsplit(url).path).suffix[1:].lower() in FILES else "media"
 
 
-def plan(folder, baidu=False):
+def plan(folder):
     cpus = os.cpu_count() or 1
     free = shutil.disk_usage(folder).free
     interfaces = psutil.net_if_stats()
@@ -91,18 +91,49 @@ def plan(folder, baidu=False):
         ),
         default=0,
     )
-    busy = (
-        psutil.cpu_percent(interval=0.06) > 82
-        or psutil.virtual_memory().available < 1536 * 2**20
-        or free < 5 * 2**30
-    )
-    jobs = 1 if busy or baidu else min(4, max(1, cpus // 4), 3 if mbps >= 500 else 2)
+    # A single short spike while loading the engine shouldn't slow the entire job.
+    busy = free < 5 * 2**30 or psutil.virtual_memory().available < 1536 * 2**20
+    if not busy and psutil.cpu_percent(interval=0.10) > 82:
+        busy = psutil.cpu_percent(interval=0.45) > 82
+    jobs = 1 if busy else min(4, max(1, cpus // 4), 3 if mbps >= 500 else 2)
     threads = (
-        1
-        if busy or baidu
-        else min(8, cpus, 8 if mbps >= 1000 else 4 if mbps >= 100 else 2)
+        1 if busy else min(8, cpus, 8 if mbps >= 1000 else 4 if mbps >= 100 else 2)
     )
-    return dict(jobs=jobs, threads=threads, free=free, link_mbps=mbps)
+    return dict(jobs=jobs, threads=threads, free=free, link_mbps=mbps, busy=busy)
+
+
+def share_urls(lines):
+    """Preserve exact URLs. Use the upstream text parser for pasted share messages."""
+    result = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"https?://[^\s]+", line, re.I) and not re.search(
+            r"[，。！；）】]$", line
+        ):
+            urls = [line]
+        else:
+            require_engine()
+            from app.core import extract_urls
+
+            urls = extract_urls(line)
+            if not urls:
+                raise Issue("未找到链接，请粘贴完整分享内容")
+            codes = re.findall(
+                r"提取码\s*[:：]?\s*([a-zA-Z0-9]{4})(?![a-zA-Z0-9])", line
+            )
+            if len(urls) == len(codes) == 1 and match(domain(urls[0]), BAIDU):
+                parsed = urlsplit(urls[0])
+                if "pwd" not in parse_qs(parsed.query, keep_blank_values=True):
+                    query = (
+                        (parsed.query + "&" if parsed.query else "") + "pwd=" + codes[0]
+                    )
+                    urls[0] = parsed._replace(query=query).geturl()
+        for url in urls:
+            domain(url)
+            result[url] = None
+    return list(result)
 
 
 def space(folder, size=0):
@@ -200,7 +231,8 @@ def require_engine():
     ).strip()
     if pin != PIN:
         raise Issue("下载核心版本不符，请核对 2.8.1 提交")
-    sys.path.insert(0, str(ENGINE))
+    if str(ENGINE) not in sys.path:
+        sys.path.insert(0, str(ENGINE))
     if not shutil.which("ffprobe") and (DESKTOP / "ffmpeg").is_dir():
         os.environ["PATH"] = str(DESKTOP / "ffmpeg") + os.pathsep + os.environ["PATH"]
 

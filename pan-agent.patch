@@ -1,0 +1,290 @@
+diff --git a/cmd/pan-engine/main.go b/cmd/pan-engine/main.go
+index 0b435f0..71b7a38 100644
+--- a/cmd/pan-engine/main.go
++++ b/cmd/pan-engine/main.go
+@@ -42,0 +43,2 @@ func main() {
++	accountFile := flag.String("account-file", "", "只读的本机加密网盘账号文件")
++	allowStage := flag.Bool("allow-stage", false, "允许当前任务临时转存")
+@@ -46,0 +49 @@ func main() {
++	engine.AllowStage = *allowStage
+@@ -77,6 +80,8 @@ func main() {
+-		Interactive: true,
+-		DataDir:     *dataDir,
+-		Defaults:    config.Defaults(*downloadDir),
+-		Events:      bridge,
+-		Protector:   prot, // nil = 本平台默认（Windows 为 DPAPI）
+-		AppVersion:  *appVersion,
++		Isolated:         true,
++		ReadOnlyAccounts: *accountFile,
++		Interactive:      true,
++		DataDir:          *dataDir,
++		Defaults:         config.Defaults(*downloadDir),
++		Events:           bridge,
++		Protector:        prot, // nil = 本平台默认（Windows 为 DPAPI）
++		AppVersion:       *appVersion,
+diff --git a/internal/account/account.go b/internal/account/account.go
+index 5292ca7..725b9dd 100644
+--- a/internal/account/account.go
++++ b/internal/account/account.go
+@@ -91,2 +91,3 @@ type Store struct {
+-	path string
+-	prot Protector
++	readOnly bool
++	path     string
++	prot     Protector
+@@ -100,0 +102,9 @@ const fileMagic = "PANDL-ACCOUNTS-1:"
++// OpenReadOnly updates a private in-memory session and never writes to the source.
++func OpenReadOnly(path string, prot Protector) (*Store, error) {
++	s, err := Open(path, prot)
++	if s != nil {
++		s.readOnly = true
++	}
++	return s, err
++}
++
+@@ -210,0 +221,3 @@ func (s *Store) saveLocked() error {
++	if s.readOnly {
++		return nil
++	}
+diff --git a/internal/account/agent_test.go b/internal/account/agent_test.go
+new file mode 100644
+index 0000000..f880bf9
+--- /dev/null
++++ b/internal/account/agent_test.go
+@@ -0,0 +1,40 @@
++package account
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestAgentReadOnly(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "accounts.dat")
++	store, err := Open(path, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = store.Put(Account{Provider: "example", UID: "sample"}); err != nil {
++		t.Fatal(err)
++	}
++	before, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	session, err := OpenReadOnly(path, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := session.Get("example"); !ok {
++		t.Fatal("missing session")
++	}
++	if err = session.Delete("example"); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := session.Get("example"); ok {
++		t.Fatal("stale memory cache")
++	}
++	after, err := os.ReadFile(path)
++	if err != nil || !bytes.Equal(before, after) {
++		t.Fatal("source account was modified")
++	}
++}
+diff --git a/internal/core/core.go b/internal/core/core.go
+index 4d695f6..5032a71 100644
+--- a/internal/core/core.go
++++ b/internal/core/core.go
+@@ -72,6 +72,8 @@ type Options struct {
+-	Interactive bool // 桌面外壳可显示验证码；CLI 默认不等待人工输入。
+-	DataDir     string
+-	Defaults    config.Settings
+-	Events      queue.EventSink
+-	Protector   account.Protector // 账号加密方式，nil 表示用本平台默认（Windows 为 DPAPI）
+-	AppVersion  string            // 软件版本（Telegram 登录时显示在它的「设备」列表里）
++	Isolated         bool
++	ReadOnlyAccounts string
++	Interactive      bool // 桌面外壳可显示验证码；CLI 默认不等待人工输入。
++	DataDir          string
++	Defaults         config.Settings
++	Events           queue.EventSink
++	Protector        account.Protector // 账号加密方式，nil 表示用本平台默认（Windows 为 DPAPI）
++	AppVersion       string            // 软件版本（Telegram 登录时显示在它的「设备」列表里）
+@@ -135 +137 @@ func New(opts Options) (*Core, error) {
+-	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler,
++	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Isolated: opts.Isolated, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler,
+@@ -145 +147,6 @@ func New(opts Options) (*Core, error) {
+-	accounts, err := account.Open(filepath.Join(opts.DataDir, "accounts.dat"), opts.Protector)
++	var accounts *account.Store
++	if opts.ReadOnlyAccounts != "" {
++		accounts, err = account.OpenReadOnly(opts.ReadOnlyAccounts, opts.Protector)
++	} else {
++		accounts, err = account.Open(filepath.Join(opts.DataDir, "accounts.dat"), opts.Protector)
++	}
+diff --git a/internal/engine/agent.go b/internal/engine/agent.go
+new file mode 100644
+index 0000000..ba2f3d2
+--- /dev/null
++++ b/internal/engine/agent.go
+@@ -0,0 +1,9 @@
++// Agent Download changes to link-downloader v2.8.1, GPL-3.0.
++package engine
++
++import "errors"
++
++// The command sets this once before it constructs providers or starts workers.
++var AllowStage = true
++
++var ErrStageRequired = Permanent(errors.New("需要临时转存，使用 --allow-stage 继续"))
+diff --git a/internal/provider/baidu/agent_test.go b/internal/provider/baidu/agent_test.go
+new file mode 100644
+index 0000000..26d45ef
+--- /dev/null
++++ b/internal/provider/baidu/agent_test.go
+@@ -0,0 +1,26 @@
++package baidu
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"pandl/internal/engine"
++)
++
++func TestAgentStageRequiresOptIn(t *testing.T) {
++	old := engine.AllowStage
++	defer func() { engine.AllowStage = old }()
++	engine.AllowStage = false
++	d, r, _ := newFakeDrive(t)
++	d.mode = "client"
++	_, err := r.Resolve(context.Background(), task(d.size, "222"), false)
++	if !errors.Is(err, engine.ErrStageRequired) || d.count("transfer") != 0 {
++		t.Fatalf("unexpected stage result: %v", err)
++	}
++	engine.AllowStage = true
++	src, err := r.Resolve(context.Background(), task(d.size, "222"), false)
++	if err != nil || src == nil || temp(t, src.Persist).TempPath == "" {
++		t.Fatalf("approved stage: %v", err)
++	}
++}
+diff --git a/internal/provider/baidu/download.go b/internal/provider/baidu/download.go
+index abaef49..825e6ec 100644
+--- a/internal/provider/baidu/download.go
++++ b/internal/provider/baidu/download.go
+@@ -136 +136,5 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
+-		src, err = r.viaDrive(ctx, v, ts) // 转存不用输验证码：百度要验证码时也先试转存，尽量不打扰用户
++		if engine.AllowStage {
++			src, err = r.viaDrive(ctx, v, ts)
++		} else {
++			err = engine.ErrStageRequired
++		}
+diff --git a/internal/provider/baidu/transfer.go b/internal/provider/baidu/transfer.go
+index 012b307..ab95639 100644
+--- a/internal/provider/baidu/transfer.go
++++ b/internal/provider/baidu/transfer.go
+@@ -27 +27 @@ import (
+-const tempDir = "/PanDL临时转存（可删除）"
++const tempDir = "/AgentDownload临时转存"
+diff --git a/internal/provider/pan123/transfer.go b/internal/provider/pan123/transfer.go
+index 8455eab..91b952b 100644
+--- a/internal/provider/pan123/transfer.go
++++ b/internal/provider/pan123/transfer.go
+@@ -23 +23 @@ import (
+-const tempDirName = "PanDL临时转存（可删除）"
++const tempDirName = "AgentDownload临时转存"
+@@ -92,0 +93,3 @@ func (r *Resolver) transfer(ctx context.Context, token, uid string, ts taskSourc
++	if !engine.AllowStage {
++		return ts, engine.ErrStageRequired
++	}
+diff --git a/internal/provider/pikpak/transfer.go b/internal/provider/pikpak/transfer.go
+index eb3b180..8fe1e24 100644
+--- a/internal/provider/pikpak/transfer.go
++++ b/internal/provider/pikpak/transfer.go
+@@ -25 +25 @@ import (
+-const tempDirName = "PanDL临时转存（可删除）"
++const tempDirName = "AgentDownload临时转存"
+@@ -273,0 +274,3 @@ func (r *Resolver) viaDrive(ctx context.Context, ts taskSource) (*engine.Source,
++	if !engine.AllowStage {
++		return nil, engine.ErrStageRequired
++	}
+diff --git a/internal/provider/quark/transfer.go b/internal/provider/quark/transfer.go
+index 6be975e..848379e 100644
+--- a/internal/provider/quark/transfer.go
++++ b/internal/provider/quark/transfer.go
+@@ -20 +20 @@ import (
+-const tempDirName = "PanDL临时转存（可删除）"
++const tempDirName = "AgentDownload临时转存"
+@@ -115,0 +116,3 @@ func (r *Resolver) Resolve(ctx context.Context, raw json.RawMessage, refresh boo
++	if !engine.AllowStage {
++		return nil, engine.ErrStageRequired
++	}
+diff --git a/internal/queue/agent_test.go b/internal/queue/agent_test.go
+new file mode 100644
+index 0000000..771afff
+--- /dev/null
++++ b/internal/queue/agent_test.go
+@@ -0,0 +1,41 @@
++package queue
++
++import (
++	"encoding/json"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"pandl/internal/fsutil"
++)
++
++func TestAgentLimitsCleanupToOwnedTasks(t *testing.T) {
++	dir := t.TempDir()
++	data := map[string]any{
++		"tasks":    []Task{{ID: "sample", Provider: "example", Status: StatusRunning}},
++		"cleanups": []Cleanup{{Provider: "example", Source: json.RawMessage("{}")}},
++	}
++	if err := fsutil.WriteJSON(filepath.Join(dir, "tasks.json"), data); err != nil {
++		t.Fatal(err)
++	}
++	m, err := New(Options{Isolated: true, DataDir: dir, Defaults: defaultsFor(t.TempDir())})
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := &blockedCleanup{started: make(chan struct{}), release: make(chan struct{}), swept: make(chan []json.RawMessage, 1)}
++	m.Register("example", r)
++	m.Start()
++	select {
++	case <-r.started:
++	case <-time.After(5 * time.Second):
++		t.Error("per-task cleanup did not start")
++	}
++	if v, err := m.Get("sample"); err != nil || v.Status != StatusPaused {
++		t.Error("interrupted task started before approval")
++	}
++	close(r.release)
++	m.Close()
++	if len(r.swept) != 0 {
++		t.Error("unrelated stages were scanned")
++	}
++}
+diff --git a/internal/queue/manager.go b/internal/queue/manager.go
+index 7bd69d9..3c5a1ea 100644
+--- a/internal/queue/manager.go
++++ b/internal/queue/manager.go
+@@ -39,0 +40 @@ type Options struct {
++	Isolated       bool
+@@ -49,0 +51 @@ type Manager struct {
++	isolated       bool
+@@ -108,0 +111 @@ func New(opts Options) (*Manager, error) {
++		isolated:       opts.Isolated,
+@@ -162,0 +166,4 @@ func New(opts Options) (*Manager, error) {
++		// Wait for the caller to verify account, task IDs and resource limits.
++		if m.isolated && t.Status == StatusQueued {
++			t.Status = StatusPaused
++		}
+@@ -196 +203,4 @@ func (m *Manager) Start() {
+-	m.sweepLocked()
++	// An isolated queue cannot see references owned by other jobs or the desktop app.
++	if !m.isolated {
++		m.sweepLocked()
++	}
