@@ -1,0 +1,4 @@
+interface:
+  display_name: "通用下载"
+  short_description: "下载并核对视频、图文文案、音频、字幕、网盘分享和普通文件"
+  default_prompt: "用 $universal-downloader 下载我提供的链接并检查文件。"

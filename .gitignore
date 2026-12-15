@@ -1,0 +1,14 @@
+.venv/
+.engine/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+pytest-cache-files-*/
+.ruff_cache/
+out/
+local.json
+*.part
+*.log
+*.dat
+*.sqlite*
+.env*
